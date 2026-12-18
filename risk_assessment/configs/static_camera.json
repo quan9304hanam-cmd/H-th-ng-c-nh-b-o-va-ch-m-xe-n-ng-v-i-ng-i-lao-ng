@@ -1,0 +1,12 @@
+{
+  "camera_type": "static_diagonal",
+  "warning_zone": [],
+  "danger_zone": [],
+  "hazard_classes": [
+    "person"
+  ],
+  "notes": [
+    "Tọa độ polygon chuẩn hóa 0..1, phải hiệu chỉnh theo ảnh camera tĩnh nhìn chéo.",
+    "Xe nâng được ghi nhận riêng, không tự động coi chính nó là đối tượng nguy hiểm."
+  ]
+}

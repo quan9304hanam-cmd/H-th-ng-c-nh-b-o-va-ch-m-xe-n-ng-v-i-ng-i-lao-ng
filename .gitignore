@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Model weights and generated training outputs
+*.pt
+*.onnx
+*.engine
+runs/
+training/runs/
+models/
+weights/
+
+# Dataset and private recordings
+dataset/
+datasets/
+data/
+*.avi
+*.mp4
+*.mkv
+
+# Runtime outputs
+outputs/*
+!outputs/.gitkeep
+tracking/outputs/*
+!tracking/outputs/.gitkeep
+
+# Local environment / credentials
+.env
+*.log
+
+# Camera credentials
+camera_system/.env

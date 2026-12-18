@@ -1,0 +1,9 @@
+# Copy to data.yaml and update path to your prepared YOLO_Combined_v1 folder.
+path: /content/drive/MyDrive/Forklift_Project/YOLO_Combined_v1
+train: images/train
+val: images/val
+test: images/test
+nc: 2
+names:
+  0: person
+  1: forklift

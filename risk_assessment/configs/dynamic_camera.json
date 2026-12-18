@@ -1,0 +1,12 @@
+{
+  "camera_type": "forklift_front",
+  "warning_zone": [],
+  "danger_zone": [],
+  "hazard_classes": [
+    "person"
+  ],
+  "notes": [
+    "Tọa độ polygon chuẩn hóa 0..1, hiệu chỉnh theo ảnh camera trước xe.",
+    "Model hiện tại chỉ có person và forklift; chưa thể phát hiện mọi vật cản nếu chưa có lớp obstacle trong dataset/model."
+  ]
+}
