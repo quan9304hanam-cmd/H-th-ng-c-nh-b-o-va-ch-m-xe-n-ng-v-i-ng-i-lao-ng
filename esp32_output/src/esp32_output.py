@@ -14,7 +14,7 @@ class ESP32WarningOutput:
         if state not in self.VALID:
             raise ValueError(f"Invalid state: {state}")
         if force or state != self.last_state:
-            self.ser.write((state + "\\n").encode("ascii"))
+            self.ser.write((state + "\n").encode("ascii"))
             self.ser.flush()
             self.last_state = state
             print("[ESP32 TX]", state)

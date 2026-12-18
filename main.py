@@ -1,22 +1,11 @@
+"""Integrated two-camera forklift/pedestrian collision-warning prototype.
+
+Run from the repository root. Camera URLs and hardware ports are configured
+through environment variables; never commit credentials to source control.
 """
-Forklift collision-warning simulation - revised integration.
+from __future__ import annotations
 
-Uses the user's original camera_system/two_cameras.py unchanged.
-- Static camera: zone-based pedestrian warning.
-- Dynamic camera: any detected person in the forward camera view => YELLOW;
-  person inside dynamic danger polygon => RED.
-- Separate polygon geometry for each camera.
-- Displays detection boxes, IDs, class counts and per-camera risk.
-
-Run from C:\\DATN in VS Code PowerShell:
-    .\\.venv\\Scripts\\Activate.ps1
-    python main.py
-
-Keys: Q/ESC quit, D toggle demo zones.
-IMPORTANT: The default polygons are illustrative, NOT calibrated safety zones.
-This is a research simulation, not a certified industrial safety system.
-"""
-
+import argparse
 import os
 import sys
 import time
@@ -26,33 +15,23 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-PROJECT_DIR = Path(__file__).resolve().parent
-CAMERA_DIR = PROJECT_DIR / "camera_system"
-MODEL_PATH = Path(os.getenv("YOLO_MODEL_PATH", str(PROJECT_DIR / "models" / "best.pt")))
-STATIC_CAMERA_INDEX = int(os.getenv("STATIC_CAMERA_INDEX", "0"))
+ROOT = Path(__file__).resolve().parent
+CAMERA_DIR = ROOT / "camera_system"
+TRACKING_SRC = ROOT / "tracking" / "src"
+RISK_SRC = ROOT / "risk_assessment" / "src"
+ESP_SRC = ROOT / "esp32_output" / "src"
 
-IMGSZ = int(os.getenv("YOLO_IMGSZ", "416"))
-CONFIDENCE = float(os.getenv("YOLO_CONF", "0.20"))
-INFER_EVERY_N_FRAMES = max(1, int(os.getenv("INFER_EVERY_N_FRAMES", "3")))
-STALE_AFTER_SECONDS = 8.0
-ZONES_ENABLED = True
+for folder in (CAMERA_DIR, TRACKING_SRC, RISK_SRC, ESP_SRC):
+    sys.path.insert(0, str(folder))
 
-# Demo polygons use normalized coordinates (0..1).
-# Static camera: broad warehouse intersection area, viewed from above/diagonal.
-STATIC_WARNING = [
-    (0.12, 0.35), (0.88, 0.35), (0.98, 0.96), (0.02, 0.96)
-]
-STATIC_DANGER = [
-    (0.34, 0.55), (0.66, 0.55), (0.78, 0.96), (0.22, 0.96)
-]
+from two_cameras import (  # noqa: E402
+    CameraReader, create_panel, STATIC_CAMERA_INDEX, RTSP_URL,
+    PANEL_WIDTH, PANEL_HEIGHT,
+)
+from id_assignment import extract_object_ids  # noqa: E402
+from risk_assessment import TwoCameraRiskAssessment  # noqa: E402
+from zone_manager import draw_zone  # noqa: E402
 
-# Dynamic camera: forward-facing corridor. Deliberately different geometry.
-DYNAMIC_WARNING = [
-    (0.28, 0.18), (0.72, 0.18), (0.98, 0.98), (0.02, 0.98)
-]
-DYNAMIC_DANGER = [
-    (0.39, 0.42), (0.61, 0.42), (0.82, 0.98), (0.18, 0.98)
-]
 
 COLORS = {
     "GREEN": (50, 190, 70),
@@ -60,380 +39,247 @@ COLORS = {
     "RED": (40, 40, 235),
     "FAULT": (180, 70, 210),
 }
-WINDOW_NAME = "FORKLIFT COLLISION WARNING - FULL SYSTEM"
+WINDOW_NAME = "FORKLIFT COLLISION WARNING - INTEGRATED SYSTEM"
 
 
-if not (CAMERA_DIR / "two_cameras.py").is_file():
-    raise FileNotFoundError(
-        "Missing camera_system/two_cameras.py. "
-        "Keep your original camera file at C:\\DATN\\camera_system\\two_cameras.py"
-    )
-
-sys.path.insert(0, str(CAMERA_DIR))
-import two_cameras as camera_module
-
-# Use camera settings defined in the original camera module. Do not duplicate RTSP URL.
-STATIC_CAMERA_INDEX = camera_module.LAPTOP_CAMERA_INDEX
-
-
-def get_class_ids(model):
-    names = model.names
-    if isinstance(names, list):
-        names = {i: name for i, name in enumerate(names)}
-
-    normalized = {
-        int(i): str(name).strip().lower().replace("_", " ").replace("-", " ")
-        for i, name in names.items()
-    }
-    person_ids = {
-        i for i, name in normalized.items()
-        if name in {"person", "pedestrian", "worker", "human"}
-    }
-    forklift_ids = {
-        i for i, name in normalized.items()
-        if "forklift" in name or "fork lift" in name
-    }
-
-    # Fallback for the project's combined dataset mapping.
-    if not person_ids and 0 in normalized:
-        person_ids = {0}
-    if not forklift_ids and 1 in normalized:
-        forklift_ids = {1}
-
-    print(f"[MODEL] names={normalized}")
-    print(f"[MODEL] person IDs={sorted(person_ids)}, forklift IDs={sorted(forklift_ids)}")
-    if not person_ids:
-        raise RuntimeError(
-            "Model does not expose a person class. Check best.pt and its class names."
-        )
-    return person_ids, forklift_ids
+def parse_args():
+    parser = argparse.ArgumentParser(description="Two-camera forklift collision warning")
+    parser.add_argument("--model", default=os.getenv("YOLO_MODEL_PATH", str(ROOT / "models" / "best.pt")))
+    parser.add_argument("--static-index", type=int, default=STATIC_CAMERA_INDEX)
+    parser.add_argument("--rtsp", default=RTSP_URL, help="Dynamic camera RTSP URL; prefer FORKLIFT_RTSP_URL env var")
+    parser.add_argument("--imgsz", type=int, default=int(os.getenv("YOLO_IMGSZ", "416")))
+    parser.add_argument("--conf", type=float, default=float(os.getenv("YOLO_CONF", "0.25")))
+    parser.add_argument("--infer-every", type=int, default=int(os.getenv("INFER_EVERY_N_FRAMES", "2")))
+    parser.add_argument("--device", default=os.getenv("YOLO_DEVICE", "cpu"))
+    parser.add_argument("--max-frame-age", type=float, default=1.5)
+    parser.add_argument("--serial-port", default=os.getenv("ESP32_COM_PORT", ""), help="Optional ESP32 COM port, e.g. COM5")
+    parser.add_argument("--no-display", action="store_true", help="Run without OpenCV window")
+    return parser.parse_args()
 
 
-def track_objects(model, frame, person_ids, forklift_ids):
-    result = model.track(
-        source=frame,
-        persist=True,
-        tracker="bytetrack.yaml",
-        conf=CONFIDENCE,
-        imgsz=IMGSZ,
-        device="cpu",
-        verbose=False,
-    )[0]
-
-    objects = []
-    boxes = result.boxes
-    if boxes is None or len(boxes) == 0:
-        return objects
-
-    coords = boxes.xyxy.cpu().numpy()
-    class_ids = boxes.cls.cpu().numpy().astype(int)
-    confidences = boxes.conf.cpu().numpy()
-    ids = (
-        boxes.id.cpu().numpy().astype(int)
-        if boxes.id is not None else np.full(len(coords), -1, dtype=int)
-    )
-
-    for box, cls_id, conf, track_id in zip(coords, class_ids, confidences, ids):
-        x1, y1, x2, y2 = map(int, box)
-        objects.append({
-            "x1": x1, "y1": y1, "x2": x2, "y2": y2,
-            "cx": (x1 + x2) // 2, "foot_y": y2,
-            "class_id": int(cls_id), "track_id": int(track_id),
-            "confidence": float(conf),
-            "person": int(cls_id) in person_ids,
-            "forklift": int(cls_id) in forklift_ids,
-        })
-    return objects
-
-
-def polygon_pixels(points, width, height):
-    return np.array(
-        [(int(x * width), int(y * height)) for x, y in points],
-        dtype=np.int32,
-    )
-
-
-def inside(point, polygon):
-    return cv2.pointPolygonTest(polygon, point, False) >= 0
-
-
-def assess_static(objects, frame_shape):
-    """Static view: warn only when pedestrian enters mapped intersection zones."""
-    if not ZONES_ENABLED:
-        return "FAULT", ["Demo zones disabled"]
-
-    h, w = frame_shape[:2]
-    warning = polygon_pixels(STATIC_WARNING, w, h)
-    danger = polygon_pixels(STATIC_DANGER, w, h)
-    state, reasons = "GREEN", []
-
-    for obj in objects:
-        if not obj["person"]:
-            continue
-        foot = (obj["cx"], obj["foot_y"])
-        if inside(foot, danger):
-            state = "RED"
-            reasons.append(f'Person ID {obj["track_id"]} in static danger zone')
-        elif inside(foot, warning) and state != "RED":
-            state = "YELLOW"
-            reasons.append(f'Person ID {obj["track_id"]} in static warning zone')
-    return state, reasons
-
-
-def assess_dynamic(objects, frame_shape):
-    """
-    Forward camera policy:
-    - Any detected person in this camera view => at least YELLOW.
-    - Person inside the closer danger polygon => RED.
-    This avoids GREEN when a pedestrian is visibly detected by the forklift camera.
-    """
-    if not ZONES_ENABLED:
-        return "FAULT", ["Demo zones disabled"]
-
-    h, w = frame_shape[:2]
-    danger = polygon_pixels(DYNAMIC_DANGER, w, h)
-    people = [obj for obj in objects if obj["person"]]
-
-    if not people:
-        return "GREEN", []
-
-    state, reasons = "YELLOW", []
-    for obj in people:
-        foot = (obj["cx"], obj["foot_y"])
-        if inside(foot, danger):
-            state = "RED"
-            reasons.append(f'Person ID {obj["track_id"]} in dynamic danger zone')
-        else:
-            reasons.append(
-                f'Person ID {obj["track_id"]} detected in forklift camera view'
-            )
-    return state, reasons
-
-
-def fuse(static_state, dynamic_state, static_ok, dynamic_ok):
-    # Emergency red takes priority; otherwise unavailable camera => FAULT.
-    if static_state == "RED" or dynamic_state == "RED":
-        return "RED"
-    if not static_ok or not dynamic_ok:
-        return "FAULT"
-    if static_state == "FAULT" or dynamic_state == "FAULT":
-        return "FAULT"
-    if static_state == "YELLOW" or dynamic_state == "YELLOW":
-        return "YELLOW"
-    return "GREEN"
-
-
-def draw_camera(frame, objects, warning_points, danger_points, title, is_dynamic=False):
+def draw_detections(frame, objects):
     out = frame.copy()
-    h, w = out.shape[:2]
-
-    if ZONES_ENABLED:
-        warn_poly = polygon_pixels(warning_points, w, h)
-        danger_poly = polygon_pixels(danger_points, w, h)
-        overlay = out.copy()
-        cv2.fillPoly(overlay, [warn_poly], (0, 190, 255))
-        cv2.fillPoly(overlay, [danger_poly], (0, 0, 255))
-        out = cv2.addWeighted(overlay, 0.12, out, 0.88, 0)
-        cv2.polylines(out, [warn_poly], True, (0, 190, 255), 2)
-        cv2.polylines(out, [danger_poly], True, (0, 0, 255), 2)
-
     for obj in objects:
-        if obj["person"]:
-            label, color = "PERSON", (255, 150, 0)
-        elif obj["forklift"]:
-            label, color = "FORKLIFT", (0, 230, 100)
-        else:
-            label, color = f'CLASS {obj["class_id"]}', (210, 210, 210)
-
-        x1, y1, x2, y2 = obj["x1"], obj["y1"], obj["x2"], obj["y2"]
+        name = str(obj.get("class_name", "object")).upper()
+        color = (255, 150, 0) if name == "PERSON" else (0, 220, 100)
+        x1, y1 = int(obj["x1"]), int(obj["y1"])
+        x2, y2 = int(obj["x2"]), int(obj["y2"])
+        tid = obj.get("track_id", "-")
+        conf = float(obj.get("confidence", 0.0))
         cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
-        cv2.putText(
-            out, f'{label} ID:{obj["track_id"]} {obj["confidence"]:.2f}',
-            (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2,
-        )
-        cv2.circle(out, (obj["cx"], obj["foot_y"]), 5, (255, 255, 255), -1)
-
-    cv2.putText(out, title, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-    cv2.putText(
-        out, "YELLOW=WARNING ZONE | RED=DANGER ZONE | DEMO GEOMETRY",
-        (12, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 230, 255), 1,
-    )
+        cv2.putText(out, f"{name} ID:{tid} {conf:.2f}",
+                    (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, color, 2)
+        cv2.circle(out, ((x1 + x2) // 2, y2), 5, (255, 255, 255), -1)
     return out
 
 
-def camera_panel(frame, title, connected, objects, warning, danger):
-    if frame is None:
-        return camera_module.create_panel(None, title, connected)
-    annotated = draw_camera(frame, objects, warning, danger, title)
-    return camera_module.create_panel(annotated, title, connected)
+def build_dashboard(overall, static_result, dynamic_result, esp_enabled):
+    width = PANEL_WIDTH * 2
+    panel = np.zeros((190, width, 3), dtype=np.uint8)
+    level = overall["level"]
+    cv2.rectangle(panel, (15, 15), (275, 100), COLORS[level], -1)
+    cv2.putText(panel, level, (35, 75), cv2.FONT_HERSHEY_DUPLEX, 1.5, (255, 255, 255), 3)
 
+    for i, (label, result) in enumerate((("STATIC", static_result), ("DYNAMIC", dynamic_result))):
+        y = 42 + i * 42
+        state = result["level"]
+        cv2.putText(panel, f"{label}: {state}", (310, y), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.68, COLORS[state], 2)
+    cv2.putText(panel, "YOLOv8 + ByteTrack | CPU/GPU | Two-camera risk fusion",
+                (310, 125), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (220, 220, 220), 1)
 
-def dashboard(static_state, dynamic_state, overall, static_people, dynamic_people, reasons):
-    width = camera_module.PANEL_WIDTH * 2
-    image = np.zeros((190, width, 3), dtype=np.uint8)
-
-    cv2.rectangle(image, (15, 15), (280, 100), COLORS[overall], -1)
-    cv2.putText(image, overall, (35, 75), cv2.FONT_HERSHEY_DUPLEX, 1.5, (255, 255, 255), 3)
-
-    cv2.putText(
-        image, f"STATIC: {static_state} | People: {static_people}",
-        (310, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.68, COLORS[static_state], 2,
-    )
-    cv2.putText(
-        image, f"DYNAMIC: {dynamic_state} | People: {dynamic_people}",
-        (310, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.68, COLORS[dynamic_state], 2,
-    )
-    cv2.putText(
-        image, "CPU | YOLOv8 + ByteTrack | SIMULATED LIGHTS / BUZZER",
-        (310, 112), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (220, 220, 220), 1,
-    )
-
-    for index, level in enumerate(("GREEN", "YELLOW", "RED")):
-        active = overall == level or (overall == "FAULT" and level == "RED")
-        cv2.circle(
-            image, (920 + index * 75, 55), 23,
-            COLORS[level] if active else (55, 55, 55), -1,
-        )
-
-    buzzer_on = overall in ("RED", "FAULT")
-    cv2.putText(
-        image, "BUZZER: ON" if buzzer_on else "BUZZER: OFF",
-        (900, 125), cv2.FONT_HERSHEY_SIMPLEX, 0.65,
-        COLORS["RED"] if buzzer_on else (190, 190, 190), 2,
-    )
-
-    summary = "; ".join(reasons) if reasons else "No warning condition"
-    cv2.putText(
-        image, summary[:135], (15, 155),
-        cv2.FONT_HERSHEY_SIMPLEX, 0.43, (220, 220, 220), 1,
-    )
-    cv2.putText(
-        image, "Q/ESC: quit | D: toggle demo zones",
-        (900, 165), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (190, 190, 190), 1,
-    )
-    return image
+    for i, state in enumerate(("GREEN", "YELLOW", "RED")):
+        active = level == state or (level == "FAULT" and state == "RED")
+        cv2.circle(panel, (920 + i * 75, 55), 22,
+                   COLORS[state] if active else (55, 55, 55), -1)
+    cv2.putText(panel, f"ESP32: {'CONNECTED' if esp_enabled else 'DISABLED'}",
+                (900, 125), cv2.FONT_HERSHEY_SIMPLEX, 0.48,
+                (80, 220, 100) if esp_enabled else (180, 180, 180), 1)
+    reasons = overall.get("reasons", [])
+    summary = "; ".join(reasons) if reasons else "No hazard detected in configured zones"
+    cv2.putText(panel, summary[:145], (15, 155), cv2.FONT_HERSHEY_SIMPLEX,
+                0.43, (225, 225, 225), 1)
+    cv2.putText(panel, "Q/ESC: quit", (1100, 175), cv2.FONT_HERSHEY_SIMPLEX,
+                0.42, (180, 180, 180), 1)
+    return panel
 
 
 def main():
-    global ZONES_ENABLED
-
-    if not MODEL_PATH.is_file():
+    args = parse_args()
+    model_path = Path(args.model)
+    if not model_path.is_file():
         raise FileNotFoundError(
-            f"Model not found: {MODEL_PATH}. Put best.pt in C:\\DATN\\models\\best.pt"
+            f"Cannot find YOLO model: {model_path}\n"
+            "Place best.pt in models/best.pt or pass --model PATH."
         )
+    if not args.rtsp:
+        raise RuntimeError("Dynamic camera RTSP URL is missing. Set FORKLIFT_RTSP_URL.")
+    if args.infer_every < 1:
+        raise ValueError("--infer-every must be >= 1")
 
-    print("[INFO] Loading YOLOv8 models on CPU...")
-    print("[INFO] RTSP source is read directly from two_cameras.py")
-    model_static = YOLO(str(MODEL_PATH))
-    model_dynamic = YOLO(str(MODEL_PATH))
-    person_static, forklift_static = get_class_ids(model_static)
-    person_dynamic, forklift_dynamic = get_class_ids(model_dynamic)
-
-    # Reuse original CameraReader and the RTSP address already configured in two_cameras.py.
-    print("[INFO] Starting original camera readers...")
-    cam_static = camera_module.CameraReader(
-        camera_module.LAPTOP_CAMERA_INDEX, "Static Camera - Laptop", is_network=False
-    )
-    cam_dynamic = camera_module.CameraReader(
-        camera_module.PHONE_RTSP_URL, "Dynamic Camera - iPhone", is_network=True
+    config_dir = ROOT / "risk_assessment" / "configs"
+    risk_engine = TwoCameraRiskAssessment(
+        config_dir=config_dir,
+        class_names={0: "person", 1: "forklift"},
+        max_frame_age_s=args.max_frame_age,
     )
 
-    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(
-        WINDOW_NAME,
-        camera_module.PANEL_WIDTH * 2,
-        camera_module.PANEL_HEIGHT + 190,
-    )
+    print("=" * 64)
+    print(" FORKLIFT–PEDESTRIAN COLLISION WARNING SYSTEM")
+    print("=" * 64)
+    print(f"[MODEL] {model_path}")
+    print(f"[DEVICE] {args.device}; imgsz={args.imgsz}; conf={args.conf}")
+    print("[CAMERA] Static: laptop/webcam; Dynamic: forklift-front RTSP")
+    print("[RISK] Independent zones loaded from risk_assessment/configs")
 
-    objects_static, objects_dynamic = [], []
-    state_static = state_dynamic = "FAULT"
-    reasons_static, reasons_dynamic = ["Waiting for webcam"], ["Waiting for RTSP"]
-    count_static = count_dynamic = 0
-    last_static = last_dynamic = 0.0
+    print("[MODEL] Loading independent YOLO trackers...")
+    model_static = YOLO(str(model_path))
+    model_dynamic = YOLO(str(model_path))
+    print("[MODEL] Classes:", model_static.names)
 
-    print("[RUNNING] Press Q/ESC to quit; D toggles demo zones.")
-    print(f"[CONFIG] confidence={CONFIDENCE}, imgsz={IMGSZ}, infer_every={INFER_EVERY_N_FRAMES}")
+    esp_output = None
+    if args.serial_port:
+        try:
+            from esp32_output import ESP32WarningOutput
+            esp_output = ESP32WarningOutput(port=args.serial_port, baudrate=115200)
+            print(f"[ESP32] Serial connected: {args.serial_port}")
+        except Exception as exc:
+            print(f"[ESP32] Could not connect ({exc}); continuing with visual output only")
 
+    static_cam = CameraReader(args.static_index, "Static Camera", is_network=False)
+    dynamic_cam = CameraReader(args.rtsp, "Dynamic Camera", is_network=True)
+
+    static_objects, dynamic_objects = [], []
+    static_frame_for_risk = dynamic_frame_for_risk = None
+    static_ts_for_risk = dynamic_ts_for_risk = None
+    static_result = {"camera": "static", "level": "FAULT", "reasons": ["Waiting for static camera"]}
+    dynamic_result = {"camera": "dynamic", "level": "FAULT", "reasons": ["Waiting for dynamic camera"]}
+    overall = {"level": "FAULT", "reasons": ["Waiting for camera streams"]}
+    frame_counts = {"static": 0, "dynamic": 0}
+    previous_sent_state = None
+
+    if not args.no_display:
+        cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(WINDOW_NAME, PANEL_WIDTH * 2, PANEL_HEIGHT + 190)
+
+    print("[RUNNING] Press Q or ESC to stop.")
     try:
         while True:
-            frame_static, connected_static = cam_static.read()
-            frame_dynamic, connected_dynamic = cam_dynamic.read()
+            frame_s, connected_s, ts_s = static_cam.read()
+            frame_d, connected_d, ts_d = dynamic_cam.read()
 
-            if frame_static is not None and connected_static:
-                count_static += 1
-                if count_static % INFER_EVERY_N_FRAMES == 0:
+            if frame_s is not None and connected_s:
+                frame_counts["static"] += 1
+                if frame_counts["static"] % args.infer_every == 0:
                     try:
-                        objects_static = track_objects(
-                            model_static, frame_static, person_static, forklift_static
-                        )
-                        state_static, reasons_static = assess_static(
-                            objects_static, frame_static.shape
-                        )
-                        last_static = time.time()
+                        result_s = model_static.track(
+                            source=frame_s, persist=True, tracker="bytetrack.yaml",
+                            imgsz=args.imgsz, conf=args.conf, device=args.device,
+                            verbose=False,
+                        )[0]
+                        static_objects = extract_object_ids(result_s, model_static.names)
+                        static_frame_for_risk, static_ts_for_risk = frame_s.copy(), ts_s
                     except Exception as exc:
-                        state_static, reasons_static = "FAULT", [f"Static AI error: {exc}"]
+                        static_frame_for_risk, static_ts_for_risk = None, None
+                        static_result = {"camera": "static", "level": "FAULT",
+                                         "reasons": [f"Static AI inference error: {exc}"]}
             else:
-                state_static, reasons_static = "FAULT", ["Static webcam disconnected"]
+                static_objects = []
+                static_frame_for_risk, static_ts_for_risk = None, None
+                static_result = {"camera": "static", "level": "FAULT", "reasons": ["Static camera disconnected"]}
 
-            if frame_dynamic is not None and connected_dynamic:
-                count_dynamic += 1
-                if count_dynamic % INFER_EVERY_N_FRAMES == 0:
+            if frame_d is not None and connected_d:
+                frame_counts["dynamic"] += 1
+                if frame_counts["dynamic"] % args.infer_every == 0:
                     try:
-                        objects_dynamic = track_objects(
-                            model_dynamic, frame_dynamic, person_dynamic, forklift_dynamic
-                        )
-                        state_dynamic, reasons_dynamic = assess_dynamic(
-                            objects_dynamic, frame_dynamic.shape
-                        )
-                        last_dynamic = time.time()
+                        result_d = model_dynamic.track(
+                            source=frame_d, persist=True, tracker="bytetrack.yaml",
+                            imgsz=args.imgsz, conf=args.conf, device=args.device,
+                            verbose=False,
+                        )[0]
+                        dynamic_objects = extract_object_ids(result_d, model_dynamic.names)
+                        dynamic_frame_for_risk, dynamic_ts_for_risk = frame_d.copy(), ts_d
                     except Exception as exc:
-                        state_dynamic, reasons_dynamic = "FAULT", [f"Dynamic AI error: {exc}"]
+                        dynamic_frame_for_risk, dynamic_ts_for_risk = None, None
+                        dynamic_result = {"camera": "dynamic", "level": "FAULT",
+                                          "reasons": [f"Dynamic AI inference error: {exc}"]}
             else:
-                state_dynamic, reasons_dynamic = "FAULT", ["Phone RTSP disconnected"]
+                dynamic_objects = []
+                dynamic_frame_for_risk, dynamic_ts_for_risk = None, None
+                dynamic_result = {"camera": "dynamic", "level": "FAULT", "reasons": ["Dynamic camera disconnected"]}
 
-            if connected_static and last_static and time.time() - last_static > STALE_AFTER_SECONDS:
-                state_static, reasons_static = "FAULT", ["Static inference timeout"]
-            if connected_dynamic and last_dynamic and time.time() - last_dynamic > STALE_AFTER_SECONDS:
-                state_dynamic, reasons_dynamic = "FAULT", ["Dynamic inference timeout"]
+            # Evaluate only when the latest inference frames from both cameras exist.
+            if static_frame_for_risk is not None and dynamic_frame_for_risk is not None:
+                overall = risk_engine.evaluate(
+                    static_objects, static_frame_for_risk,
+                    dynamic_objects, dynamic_frame_for_risk,
+                    static_timestamp=static_ts_for_risk,
+                    dynamic_timestamp=dynamic_ts_for_risk,
+                )
+                static_result, dynamic_result = overall["static"], overall["dynamic"]
+            else:
+                overall = {
+                    "level": "FAULT",
+                    "reasons": static_result.get("reasons", []) + dynamic_result.get("reasons", []),
+                }
 
-            overall = fuse(state_static, state_dynamic, connected_static, connected_dynamic)
+            if esp_output is not None and overall["level"] != previous_sent_state:
+                try:
+                    esp_output.send_state(overall["level"])
+                    previous_sent_state = overall["level"]
+                except Exception as exc:
+                    print(f"[ESP32] Send error: {exc}")
+                    try:
+                        esp_output.close()
+                    except Exception:
+                        pass
+                    esp_output = None
 
-            panel_static = camera_panel(
-                frame_static, "CAMERA 01 - STATIC", connected_static,
-                objects_static, STATIC_WARNING, STATIC_DANGER,
-            )
-            panel_dynamic = camera_panel(
-                frame_dynamic, "CAMERA 02 - DYNAMIC", connected_dynamic,
-                objects_dynamic, DYNAMIC_WARNING, DYNAMIC_DANGER,
-            )
-
-            people_static = sum(obj["person"] for obj in objects_static)
-            people_dynamic = sum(obj["person"] for obj in objects_dynamic)
-            reasons = reasons_static + reasons_dynamic
-
-            view = np.vstack((
-                np.hstack((panel_static, panel_dynamic)),
-                dashboard(
-                    state_static, state_dynamic, overall,
-                    people_static, people_dynamic, reasons,
-                ),
-            ))
-            cv2.imshow(WINDOW_NAME, view)
-
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27):
-                break
-            if key == ord("d"):
-                ZONES_ENABLED = not ZONES_ENABLED
-                print("[ZONE] Demo zones:", "ON" if ZONES_ENABLED else "OFF")
+            if not args.no_display:
+                if frame_s is not None:
+                    annotated_s = draw_detections(frame_s, static_objects)
+                    cfg = risk_engine.configs["static"]
+                    draw_zone(annotated_s, cfg.get("warning_zone", []), (0, 200, 255), "WARNING")
+                    draw_zone(annotated_s, cfg.get("danger_zone", []), (0, 0, 255), "DANGER")
+                else:
+                    annotated_s = None
+                if frame_d is not None:
+                    annotated_d = draw_detections(frame_d, dynamic_objects)
+                    cfg = risk_engine.configs["dynamic"]
+                    draw_zone(annotated_d, cfg.get("warning_zone", []), (0, 200, 255), "WARNING")
+                    draw_zone(annotated_d, cfg.get("danger_zone", []), (0, 0, 255), "DANGER")
+                else:
+                    annotated_d = None
+                left = create_panel(annotated_s, "CAMERA 01 - STATIC / DIAGONAL", connected_s)
+                right = create_panel(annotated_d, "CAMERA 02 - DYNAMIC / FORKLIFT", connected_d)
+                dashboard = build_dashboard(overall, static_result, dynamic_result, esp_output is not None)
+                cv2.imshow(WINDOW_NAME, np.vstack((np.hstack((left, right)), dashboard)))
+                if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
+                    break
 
     except KeyboardInterrupt:
-        print("[INFO] Keyboard interrupt.")
+        print("\n[STOP] Keyboard interrupt")
+    except Exception as exc:
+        print(f"[ERROR] {type(exc).__name__}: {exc}")
+        if esp_output is not None:
+            try:
+                esp_output.send_state("FAULT", force=True)
+            except Exception:
+                pass
+        raise
     finally:
-        cam_static.stop()
-        cam_dynamic.stop()
-        cv2.destroyAllWindows()
-        print("[INFO] System stopped.")
+        if esp_output is not None:
+            try:
+                esp_output.send_state("FAULT", force=True)
+                esp_output.close()
+            except Exception as exc:
+                print(f"[ESP32] Cleanup warning: {exc}")
+        static_cam.stop()
+        dynamic_cam.stop()
+        if not args.no_display:
+            cv2.destroyAllWindows()
+        print("[STOP] Camera threads and outputs closed")
 
 
 if __name__ == "__main__":

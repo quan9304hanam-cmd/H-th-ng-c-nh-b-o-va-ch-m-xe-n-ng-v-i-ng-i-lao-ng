@@ -1,4 +1,3 @@
-
 # Python
 __pycache__/
 *.py[cod]
@@ -12,7 +11,9 @@ venv/
 *.engine
 runs/
 training/runs/
-models/
+models/*
+!models/README.md
+!models/.gitkeep
 weights/
 
 # Dataset and private recordings
@@ -32,19 +33,4 @@ tracking/outputs/*
 # Local environment / credentials
 .env
 *.log
-
-# Camera credentials
 camera_system/.env
-
-__pycache__/
-*.py[cod]
-.ipynb_checkpoints/
-.venv/
-venv/
-.env
-runs/
-outputs/*
-!outputs/.gitkeep
-*.log
-.DS_Store
-
