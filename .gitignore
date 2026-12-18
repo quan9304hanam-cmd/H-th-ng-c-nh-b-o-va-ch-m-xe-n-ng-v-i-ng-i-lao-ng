@@ -1,3 +1,4 @@
+
 # Python
 __pycache__/
 *.py[cod]
@@ -34,3 +35,16 @@ tracking/outputs/*
 
 # Camera credentials
 camera_system/.env
+
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+.env
+runs/
+outputs/*
+!outputs/.gitkeep
+*.log
+.DS_Store
+
